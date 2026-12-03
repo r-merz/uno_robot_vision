@@ -36,18 +36,23 @@ def print_hand():
 # Current card on top of the discard pile.
 top_discard_card = None
 
-# shared vision state dictionary 
-# hold only usable results and signle object robot control code reads
-# Single robot-ready state updated every camera frame.
+# Effective color currently in play.
+# Normally matches the discard-card color; after a Wild it is the declared color.
+active_color = None
+
+# Single robot-ready state. It is updated every camera frame later.
 vision_state = {
+    "inspection_ready": False,
     "discard": None,
     "hand_scan": None,
-    "robot_hand": [],
+    "hand_card_captured": False,
+    "robot_hand": [None] * 10,
     "legal_slot": None
 }
 
-def set_top_discard_card(color, rank):
+def set_top_discard_card(color, rank, declared_color=None):
     global top_discard_card
+    global active_color
 
     top_discard_card = {
         "color": color,
@@ -55,13 +60,49 @@ def set_top_discard_card(color, rank):
     }
 
     if color == "WILD":
-        print("\nTop discard: WILD\n")
+        active_color = declared_color
+
+        if active_color is None:
+            print("\nTop discard: WILD -- waiting for declared color.\n")
+        else:
+            print(f"\nTop discard: WILD | active color: {active_color}\n")
+
     else:
+        active_color = color
         print(f"\nTop discard: {color} {rank}\n")
 
-def find_legal_card_slot():
-    # Cannot choose a card until the discard pile has been scanned.
+def choose_wild_color():
+    # Robot chooses the color it has most often after playing a Wild.
+    colors = ["RED", "YELLOW", "GREEN", "BLUE"]
+
+    color_counts = {
+        color: sum(
+            card is not None and card["color"] == color
+            for card in robot_hand
+        )
+        for color in colors
+    }
+
+    return max(colors, key=color_counts.get)
+
+
+def declare_wild_color(color):
+    global active_color
+
     if top_discard_card is None:
+        print("Cannot declare a color: no discard card is stored.")
+        return
+
+    if top_discard_card["color"] != "WILD":
+        print("Cannot declare a color: top discard is not a WILD.")
+        return
+
+    active_color = color
+    print(f"Wild declared color: {active_color}")
+    report_legal_move()
+
+def find_legal_card_slot():
+    if top_discard_card is None or active_color is None:
         return None
 
     wild_slot = None
@@ -70,14 +111,17 @@ def find_legal_card_slot():
         if card is None:
             continue
 
-        # Keep a Wild as a fallback if no normal card is legal.
         if card["color"] == "WILD":
             if wild_slot is None:
                 wild_slot = slot
             continue
 
-        same_color = card["color"] == top_discard_card["color"]
-        same_rank = card["rank"] == top_discard_card["rank"]
+        same_color = card["color"] == active_color
+
+        same_rank = (
+            top_discard_card["rank"] is not None
+            and card["rank"] == top_discard_card["rank"]
+        )
 
         if same_color or same_rank:
             return slot
@@ -91,15 +135,26 @@ def play_card_from_slot(slot):
         print(f"Cannot play slot {slot}: it is empty.")
         return
 
-    # The played card becomes the new top discard card.
-    set_top_discard_card(card["color"], card["rank"])
-
-    # The physical hand slot is now empty.
-    remove_card_from_hand(slot)
-
     if card["color"] == "WILD":
-        print(f"Robot played WILD from slot {slot}.")
+        chosen_color = choose_wild_color()
+
+        set_top_discard_card(
+            "WILD",
+            None,
+            declared_color=chosen_color
+        )
+
+        remove_card_from_hand(slot)
+
+        print(
+            f"Robot played WILD from slot {slot}. "
+            f"Declared color: {chosen_color}"
+        )
+
     else:
+        set_top_discard_card(card["color"], card["rank"])
+        remove_card_from_hand(slot)
+
         print(
             f"Robot played {card['color']} {card['rank']} "
             f"from slot {slot}."
@@ -151,7 +206,8 @@ last_confirmed_card = None
 # Automatic two-zone scan settings.
 AUTO_CONFIRM_FRAMES = 3
 DISCARD_MIN_CONFIDENCE = 50
-HAND_EMPTY_FRAMES_TO_REARM = 5 # after hand card is saved, remain locked until hand zone reports no card for 5 consecutive frames
+HAND_MIN_CONFIDENCE = 50 
+HAND_EMPTY_FRAMES_TO_REARM = 4 # after hand card is saved, remain locked until hand zone reports no card for 5 consecutive frames
 
 hand_scan_history = deque(maxlen=AUTO_CONFIRM_FRAMES)
 discard_history = deque(maxlen=AUTO_CONFIRM_FRAMES)
@@ -567,6 +623,18 @@ def discard_ready_identity(card_result):
         card_result["rank"]
     )
 
+def hand_ready_identity(card_result):
+    if not card_result_is_usable(card_result):
+        return None
+
+    if card_result["confidence"] < HAND_MIN_CONFIDENCE:
+        return None
+
+    return (
+        card_result["color"],
+        card_result["rank"]
+    )
+
 # automate legal card thinking without moving any card
 def report_legal_move():
     # Only reports a recommendation. It does not move or remove any card.
@@ -607,10 +675,13 @@ def auto_update_game_state(discard_result, hand_result):
     else:
         hand_empty_frames = 0
 
-        hand_identity = confirmed_card_identity(
-            hand_result,
-            hand_scan_history
-        )
+        # hand_identity = confirmed_card_identity(
+        #     hand_result,
+        #     hand_scan_history
+        # )
+
+        # Save the hand card immediately once its score reaches 50%.
+        hand_identity = hand_ready_identity(hand_result)
 
         if hand_identity is not None and not hand_scan_locked:
             empty_slot = next_empty_hand_slot()
@@ -618,6 +689,8 @@ def auto_update_game_state(discard_result, hand_result):
             if empty_slot is None:
                 print("Robot hand is full: no empty slot available.")
                 hand_scan_locked = True
+                # Re-evaluate the robot's best legal card after inventory changes.
+                report_legal_move()
 
             else:
                 add_card_to_hand(
@@ -697,11 +770,17 @@ def update_vision_state(discard_result, hand_result):
     else:
         legal_slot = find_legal_card_slot()
 
+    discard_ready = confirmed_discard is not None
+    hand_ready = confirmed_hand_scan is not None
+
     vision_state = {
+        "inspection_ready": discard_ready and hand_ready,
         "discard": confirmed_discard,
         "hand_scan": confirmed_hand_scan,
+        "hand_card_captured": hand_scan_locked,
         "robot_hand": hand_copy,
-        "legal_slot": legal_slot
+        "legal_slot": legal_slot, 
+        "active_color": active_color, 
     }
 
 
@@ -711,22 +790,26 @@ while True:
     if not success:
         break
 
+    # rotate camera image 180 degrees (upside down to right side up)
+    frame = cv2.flip(frame, -1) #0 for vertical flip only, 1 for horizontal mirror only
+
     # Keep an untouched image for contour detection.
     clean_frame = frame.copy()
     frame_height, frame_width = frame.shape[:2]
 
+    # Portrait card-sized zones with a small margin around each card.
     discard_zone = (
-        int(frame_width * 0.05),
-        int(frame_height * 0.15),
-        int(frame_width * 0.43),
-        int(frame_height * 0.85)
+        int(frame_width * 0.25),
+        int(frame_height * 0.20),
+        int(frame_width * 0.47),
+        int(frame_height * 0.80)
     )
 
     hand_zone = (
-        int(frame_width * 0.57),
-        int(frame_height * 0.15),
-        int(frame_width * 0.95),
-        int(frame_height * 0.85)
+        int(frame_width * 0.53),
+        int(frame_height * 0.20),
+        int(frame_width * 0.75),
+        int(frame_height * 0.80)
     )
 
     # Crop each zone from the clean frame, then identify its card separately.
@@ -805,7 +888,7 @@ while True:
 
     cv2.putText(
         frame,
-        "T: save discard | 0-9: save hand card | P: choose | R: play | Q: quit",
+        "AUTO SCAN | P: choose | V: Vision state dictionary | Q: quit",
         (20, frame_height - 20),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.5,
@@ -851,18 +934,16 @@ while True:
                     f"{card['color']} {card['rank']}"
                 )
 
-    # R commits the recommended card as played after it is physically moved.
-    if key == ord("r"):
-        legal_slot = find_legal_card_slot()
+    # Human declares the active color after playing a Wild.
+    wild_color_keys = {
+        ord("r"): "RED",
+        ord("y"): "YELLOW",
+        ord("g"): "GREEN",
+        ord("b"): "BLUE"
+    }
 
-        if top_discard_card is None:
-            print("Cannot play: scan the discard card and press T first.")
-
-        elif legal_slot is None:
-            print("Cannot play: no legal card is available.")
-
-        else:
-            play_card_from_slot(legal_slot)
+    if key in wild_color_keys:
+        declare_wild_color(wild_color_keys[key])
 
     # V prints the one robot-ready state object.
     if key == ord("v"):
@@ -870,7 +951,7 @@ while True:
         print(vision_state)
         print("--------------------\n")
 
-        
+
     # 0 through 9 saves the card currently visible in the hand-scan zone.
     if ord("0") <= key <= ord("9"):
         slot = key - ord("0")
