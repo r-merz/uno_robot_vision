@@ -1,18 +1,20 @@
 # uno_robot_vision
 1. Download all files using Code > Download ZIP > Extract all from ZIP file
 
-Check that all files are inside the ZIP folder: 
-uno_card_vision.py
-number_templates/
-card_images/              # optional, but useful for testing
-save_number_templates.py  # optional, but useful if recapturing templates
+  Check that all files are inside the ZIP folder: 
+  
+  uno_card_vision.py
+  number_templates/
+  card_images/              # optional, but useful for testing
+  save_number_templates.py  # optional, but useful if recapturing templates
 
 2. Install Python 3, OpenCV, NumPy
 3. Inside the terminal from the copied project folder, create and run a virtual environment using the following commands:
-python3 -m venv.venv source
-source .venv/bin/activate
-python -m pip install --upgrade pip
-pip install opencv-python numpy
+   
+  python3 -m venv.venv source
+  source .venv/bin/activate
+  python -m pip install --upgrade pip
+  pip install opencv-python numpy
 
 Confirm using the following command: python -c "import cv2, numpy; print('OpenCV:', cv2.__version__)"
 
