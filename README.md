@@ -16,7 +16,7 @@
   python -m pip install --upgrade pip
   pip install opencv-python numpy
 
-Confirm using the following command: python -c "import cv2, numpy; print('OpenCV:', cv2.__version__)"
+  Confirm using the following command: python -c "import cv2, numpy; print('OpenCV:', cv2.__version__)"
 
 4. Run the program from the project folder: python3 uno_card_vision.py
 
