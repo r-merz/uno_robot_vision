@@ -1,3 +1,6 @@
+## discard zone left hand scan zone right 
+## discard zone has one top card only while hand scan zone has one robot card only
+
 import cv2
 import numpy as np
 from pathlib import Path
@@ -32,6 +35,16 @@ def print_hand():
 
 # Current card on top of the discard pile.
 top_discard_card = None
+
+# shared vision state dictionary 
+# hold only usable results and signle object robot control code reads
+# Single robot-ready state updated every camera frame.
+vision_state = {
+    "discard": None,
+    "hand_scan": None,
+    "robot_hand": [],
+    "legal_slot": None
+}
 
 def set_top_discard_card(color, rank):
     global top_discard_card
@@ -97,10 +110,23 @@ MIN_MATCH_SCORE = 0.22
 
 camera = cv2.VideoCapture(CAMERA_INDEX, cv2.CAP_AVFOUNDATION)
 
+# Request a faster, lower-resolution live stream.
+camera.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
+camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
+
+# Request only the newest available frame instead of a queue of old frames.
+camera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
 if not camera.isOpened():
     print("Could not open camera.")
     raise SystemExit
 
+print(
+    "Camera resolution:",
+    int(camera.get(cv2.CAP_PROP_FRAME_WIDTH)),
+    "x",
+    int(camera.get(cv2.CAP_PROP_FRAME_HEIGHT))
+)
 
 # stability settings 
 STABLE_FRAMES_REQUIRED = 5
@@ -120,6 +146,19 @@ prediction_history = deque(maxlen=PREDICTION_WINDOW)
 # Card currently confirmed by the camera.
 # It is None until vision has a usable result.
 last_confirmed_card = None
+
+# automatic scan settings 
+# Automatic two-zone scan settings.
+AUTO_CONFIRM_FRAMES = 3
+DISCARD_MIN_CONFIDENCE = 50
+HAND_EMPTY_FRAMES_TO_REARM = 5 # after hand card is saved, remain locked until hand zone reports no card for 5 consecutive frames
+
+hand_scan_history = deque(maxlen=AUTO_CONFIRM_FRAMES)
+discard_history = deque(maxlen=AUTO_CONFIRM_FRAMES)
+
+hand_scan_locked = False
+hand_empty_frames = 0
+last_discard_identity = None
 
 def order_points(points):
     points = points.reshape(4, 2).astype("float32")
@@ -262,15 +301,15 @@ def detect_card_type(flat_card):
     color_roi = flat_card[65:385, 20:280]
     hsv = cv2.cvtColor(color_roi, cv2.COLOR_BGR2HSV)
 
-# Wild cards are primarily black in the central card region.
+    # Wild cards are primarily black in the central card region.
     black = cv2.countNonZero(
         cv2.inRange(hsv, (0, 0, 0), (179, 255, 70))
     )
 
     total_pixels = color_roi.shape[0] * color_roi.shape[1]
 
-    if black > 0.25 * total_pixels:
-        return "WILD"
+    # if black > 0.25 * total_pixels:
+    #     return "WILD"
 
     red_mask = (
         cv2.inRange(hsv, (0, 80, 60), (10, 255, 255)) +
@@ -354,14 +393,8 @@ for digit in range(10):
 # add_card_to_hand(1, "BLUE", 3)
 # add_card_to_hand(2, "WILD", None)
 
-
-while True:
-    success, frame = camera.read()
-
-    if not success:
-        break
-
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+def find_card_contour(zone_image):
+    gray = cv2.cvtColor(zone_image, cv2.COLOR_BGR2GRAY)
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
     edges = cv2.Canny(blur, 50, 150)
 
@@ -371,285 +404,414 @@ while True:
         cv2.CHAIN_APPROX_SIMPLE
     )
 
-    card_contour = None
-
     for contour in sorted(contours, key=cv2.contourArea, reverse=True):
         perimeter = cv2.arcLength(contour, True)
         corners = cv2.approxPolyDP(contour, 0.02 * perimeter, True)
 
         if len(corners) == 4 and cv2.contourArea(corners) > 1500:
-            card_contour = corners
-            break
+            return corners
 
-    ## stability check 
-    if card_contour is not None:
-        current_center = np.mean(
-            card_contour.reshape(4, 2),
-            axis=0
+    return None
+
+
+def scan_card_in_zone(zone_image):
+    card_contour = find_card_contour(zone_image)
+
+    if card_contour is None:
+        return None
+
+    flat_card = warp_card(zone_image, card_contour)
+    detected_color, _, _ = detect_card_type(flat_card)
+
+    # Wild cards do not need number-template matching.
+    if detected_color == "WILD":
+        return {
+            "color": "WILD",
+            "rank": None,
+            "confidence": 100,
+            "flat_card": flat_card,
+            "contour": card_contour
+        }
+
+    # Use the same three number regions as the existing single-card detector.
+    center_crop = flat_card[120:340, 60:240].copy()
+    top_left_crop = flat_card[15:135, 10:115].copy()
+    bottom_right_crop = flat_card[315:435, 185:290].copy()
+
+    bottom_right_crop = cv2.rotate(
+        bottom_right_crop,
+        cv2.ROTATE_180
+    )
+
+    center_digit, center_score, center_angle = best_digit_match(
+        center_crop,
+        template_sets["CENTER"],
+        FULL_ANGLE_SEARCH
+    )
+
+    corner_angles = [
+        (center_angle + offset) % 360
+        for offset in CORNER_ANGLE_OFFSETS
+    ]
+
+    top_digit, top_score, _ = best_digit_match(
+        top_left_crop,
+        template_sets["TOP_LEFT"],
+        corner_angles
+    )
+
+    bottom_digit, bottom_score, _ = best_digit_match(
+        bottom_right_crop,
+        template_sets["BOTTOM_RIGHT"],
+        corner_angles
+    )
+
+    results = [
+        (center_digit, center_score),
+        (top_digit, top_score),
+        (bottom_digit, bottom_score)
+    ]
+
+    valid_digits = [
+        digit for digit, score in results
+        if score >= MIN_MATCH_SCORE
+    ]
+
+    if not valid_digits:
+        detected_number = "UNKNOWN"
+    else:
+        detected_number = max(
+            set(valid_digits),
+            key=valid_digits.count
         )
-        current_area = cv2.contourArea(card_contour)
 
-        if previous_center is not None:
-            center_shift = np.linalg.norm(
-                current_center - previous_center
-            )
+        agreement_count = valid_digits.count(detected_number)
 
-            area_change = abs(
-                current_area - previous_area
-            ) / max(previous_area, 1)
+        # Require two agreeing areas, unless the center result is very strong.
+        if agreement_count < 2 and center_score < 0.45:
+            detected_number = "UNKNOWN"
 
-            if (
-                center_shift < MAX_CENTER_SHIFT
-                and area_change < MAX_AREA_CHANGE
-            ):
-                stable_frames += 1
-            else:
-                stable_frames = 0
-        else:
-            stable_frames = 0
+    confidence = int(
+        100 * max(center_score, top_score, bottom_score)
+    )
 
-        previous_center = current_center
-        previous_area = current_area
+    return {
+        "color": detected_color,
+        "rank": detected_number,
+        "confidence": confidence,
+        "flat_card": flat_card,
+        "contour": card_contour
+    }
 
-        # Do not identify a card until it has stopped moving.
-        if stable_frames < STABLE_FRAMES_REQUIRED:
-            prediction_history.clear()
-            cv2.drawContours(
-                frame,
-                [card_contour],
-                -1,
-                (0, 255, 255),
-                3
-            )
 
-            cv2.putText(
-                frame,
-                f"Hold card still: {stable_frames}/{STABLE_FRAMES_REQUIRED}",
-                (20, 45),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.8,
-                (0, 255, 255),
-                2
-            )
+def format_card_result(card_result):
+    if card_result is None:
+        return "NO CARD"
 
-            cv2.imshow("Uno Card Vision - Q quits", frame)
+    if card_result["color"] == "WILD":
+        return "WILD"
 
-            if cv2.waitKey(1) & 0xFF == ord("q"):
-                break
+    return (
+        f"{card_result['color']} {card_result['rank']} "
+        f"({card_result['confidence']}%)"
+    )
 
-            continue
+
+def card_result_is_usable(card_result):
+    if card_result is None:
+        return False
+
+    if card_result["color"] == "WILD":
+        return True
+
+    return card_result["rank"] != "UNKNOWN"
+
+def next_empty_hand_slot():
+    for slot, card in enumerate(robot_hand):
+        if card is None:
+            return slot
+
+    return None
+
+
+def confirmed_card_identity(card_result, history):
+    # Do not save NO CARD or UNKNOWN results.
+    if not card_result_is_usable(card_result):
+        history.clear()
+        return None
+
+    identity = (
+        card_result["color"],
+        card_result["rank"]
+    )
+
+    history.append(identity)
+
+    if len(history) < AUTO_CONFIRM_FRAMES:
+        return None
+
+    if all(item == identity for item in history):
+        return identity
+
+    return None
+
+def discard_ready_identity(card_result):
+    if not card_result_is_usable(card_result):
+        return None
+
+    if card_result["confidence"] < DISCARD_MIN_CONFIDENCE:
+        return None
+
+    return (
+        card_result["color"],
+        card_result["rank"]
+    )
+
+# automate legal card thinking without moving any card
+def report_legal_move():
+    # Only reports a recommendation. It does not move or remove any card.
+    if top_discard_card is None:
+        return
+
+    legal_slot = find_legal_card_slot()
+
+    if legal_slot is None:
+        print("Decision: no legal card; robot should draw.")
 
     else:
-        previous_center = None
-        previous_area = None
-        stable_frames = 0
-    if card_contour is not None:
-        cv2.drawContours(frame, [card_contour], -1, (0, 255, 0), 3)
+        card = robot_hand[legal_slot]
 
-        flat_card = warp_card(frame, card_contour)
-        detected_color, color_counts, black_ratio = detect_card_type(flat_card)
-        wild_debug = (
-            f"R:{color_counts['RED']} "
-            f"Y:{color_counts['YELLOW']} "
-            f"G:{color_counts['GREEN']} "
-            f"B:{color_counts['BLUE']} "
-            f"Black:{black_ratio:.2f}"
-        )
-
-        cv2.putText(
-            frame,
-            wild_debug,
-            (20, 80),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.45,
-            (0, 255, 255),
-            1
-        )
-
-        if detected_color == "WILD":
-            detected_number = ""
-            result_text = "Detected: WILD"
-
+        if card["color"] == "WILD":
+            print(f"Decision: robot may play slot {legal_slot}: WILD")
         else:
-            # Same three regions used when templates were captured.
-            center_crop = flat_card[120:340, 60:240].copy()
-            top_left_crop = flat_card[15:135, 10:115].copy()
-            bottom_right_crop = flat_card[315:435, 185:290].copy()
-
-            # Bottom-right is printed upside down relative to top-left.
-            bottom_right_crop = cv2.rotate(
-                bottom_right_crop,
-                cv2.ROTATE_180
+            print(
+                f"Decision: robot may play slot {legal_slot}: "
+                f"{card['color']} {card['rank']}"
             )
 
-            # center_digit, center_score, center_angle = best_digit_match(
-            #     center_crop,
-            #     template_sets["CENTER"]
-            # )
 
-            # top_digit, top_score, top_angle = best_digit_match(
-            #     top_left_crop,
-            #     template_sets["TOP_LEFT"]
-            # )
+def auto_update_game_state(discard_result, hand_result):
+    global hand_scan_locked
+    global hand_empty_frames
+    global last_discard_identity
 
-            # bottom_digit, bottom_score, bottom_angle = best_digit_match(
-            #     bottom_right_crop,
-            #     template_sets["BOTTOM_RIGHT"]
-            # )
+    # --- HAND SCAN ZONE ---
+    # Rearm only after the prior card has left the hand-scan zone.
+    if hand_result is None:
+        hand_empty_frames += 1
 
-            center_digit, center_score, center_angle = best_digit_match(
-                center_crop,
-                template_sets["CENTER"],
-                FULL_ANGLE_SEARCH
-            )
-
-            corner_angles = [
-                (center_angle + offset) % 360
-                for offset in CORNER_ANGLE_OFFSETS
-            ]
-
-            top_digit, top_score, top_angle = best_digit_match(
-                top_left_crop,
-                template_sets["TOP_LEFT"],
-                corner_angles
-            )
-
-            bottom_digit, bottom_score, bottom_angle = best_digit_match(
-                bottom_right_crop,
-                template_sets["BOTTOM_RIGHT"],
-                corner_angles
-            )
-
-            results = [
-                ("CENTER", center_digit, center_score, center_angle),
-                ("TOP", top_digit, top_score, top_angle),
-                ("BOTTOM", bottom_digit, bottom_score, bottom_angle)
-            ]
-
-            # Vote only with results that meet the minimum confidence.
-            valid_digits = [
-                digit for _, digit, score, _ in results
-                if score >= MIN_MATCH_SCORE
-            ]
-
-            if valid_digits:
-                detected_number = max(
-                    set(valid_digits),
-                    key=valid_digits.count
-                )
-            else:
-                detected_number = "UNKNOWN"
-
-            # Require two agreeing regions. Center alone can pass only
-            # with a much stronger score.
-            agreement_count = valid_digits.count(detected_number)
-
-            # wait for three consistent frames before accepting a num 
-            # show confidence based on how consistently that num appears
-            # in recent five-frame window 
-            if agreement_count < 2 and center_score < 0.45:
-                detected_number = "UNKNOWN"
-
-            if detected_number != "UNKNOWN":
-                prediction_history.append(detected_number)
-
-            if len(prediction_history) < 3:
-                detected_number = "CHECKING"
-                confidence = 0
-
-            else:
-                voted_number = max(
-                    set(prediction_history),
-                    key=prediction_history.count
-                )
-
-                vote_count = prediction_history.count(voted_number)
-                confidence = int(
-                    100 * vote_count / len(prediction_history)
-                )
-
-                if vote_count >= 3:
-                    detected_number = voted_number
-                else:
-                    detected_number = "UNKNOWN"
-
-            result_text = (
-                f"Detected: {detected_color} {detected_number} "
-                f"| confidence: {confidence}%"
-            )
-
-            cv2.putText(
-                flat_card,
-                f"C:{center_digit} {center_score:.2f}",
-                (10, 370),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.45,
-                (0, 255, 0),
-                1
-            )
-
-            cv2.putText(
-                flat_card,
-                f"TL:{top_digit} {top_score:.2f}",
-                (10, 395),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.45,
-                (255, 0, 0),
-                1
-            )
-
-            cv2.putText(
-                flat_card,
-                f"BR:{bottom_digit} {bottom_score:.2f}",
-                (10, 420),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.45,
-                (0, 0, 255),
-                1
-            )
-
-            cv2.imshow("Center Number", center_crop)
-            cv2.imshow("Top Left Number", top_left_crop)
-            cv2.imshow("Bottom Right Number", bottom_right_crop)
-
-            # Make the most recent reliable card available to the inventory.
-        if detected_color == "WILD":
-            last_confirmed_card = {
-                "color": "WILD",
-                "rank": None
-            }
-
-        elif detected_number not in ("UNKNOWN", "CHECKING"):
-            last_confirmed_card = {
-                "color": detected_color,
-                "rank": detected_number
-            }
-
-        else:
-            last_confirmed_card = None
-        cv2.putText(
-            frame,
-            result_text,
-            (20, 45),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.9,
-            (0, 255, 0),
-            3
-        )
-
-        cv2.imshow("Straightened Uno Card", flat_card)
+        if hand_empty_frames >= HAND_EMPTY_FRAMES_TO_REARM:
+            hand_scan_locked = False
+            hand_scan_history.clear()
 
     else:
-        last_confirmed_card = None 
-        cv2.putText(
-            frame,
-            "NO CARD FOUND",
-            (20, 45),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            1,
-            (0, 0, 255),
-            3
+        hand_empty_frames = 0
+
+        hand_identity = confirmed_card_identity(
+            hand_result,
+            hand_scan_history
         )
+
+        if hand_identity is not None and not hand_scan_locked:
+            empty_slot = next_empty_hand_slot()
+
+            if empty_slot is None:
+                print("Robot hand is full: no empty slot available.")
+                hand_scan_locked = True
+
+            else:
+                add_card_to_hand(
+                    empty_slot,
+                    hand_result["color"],
+                    hand_result["rank"]
+                )
+
+                print(
+                    f"Auto-saved HAND card to slot {empty_slot}: "
+                    f"{format_card_result(hand_result)}"
+                )
+
+                # Prevent repeated saving until this card leaves the zone.
+                hand_scan_locked = True
+
+    # --- DISCARD ZONE ---
+    # Update only when a newly recognized top card differs from the last one.
+    # Discard saves immediately when its score is at least 50%.
+    # currently blocks duplicates 
+    # Use the same multi-frame confirmation process as the hand-scan zone.
+    # discard_identity = confirmed_card_identity(
+    #     discard_result,
+    #     discard_history
+    # )
+
+    # Save a recognized discard card as soon as its score reaches 25%.
+    discard_identity = discard_ready_identity(discard_result)
+
+    if (
+        discard_identity is not None
+        and discard_identity != last_discard_identity
+    ):
+        set_top_discard_card(
+            discard_result["color"],
+            discard_result["rank"]
+        )
+
+        print(
+            "Auto-saved DISCARD card:",
+            format_card_result(discard_result)
+        )
+
+        last_discard_identity = discard_identity # discard auto-save
+        report_legal_move() # auto print legal recommendation whenever top discard changes 
+
+def update_vision_state(discard_result, hand_result):
+    global vision_state
+
+    # Use confirmed game-state discard data, not a temporary raw reading.
+    if top_discard_card is None:
+        confirmed_discard = None
+    else:
+        confirmed_discard = {
+            "color": top_discard_card["color"],
+            "rank": top_discard_card["rank"]
+        }
+
+    # Hand scan is included only when the camera has a usable result.
+    if card_result_is_usable(hand_result):
+        confirmed_hand_scan = {
+            "color": hand_result["color"],
+            "rank": hand_result["rank"],
+            "confidence": hand_result["confidence"]
+        }
+    else:
+        confirmed_hand_scan = None
+
+    # Make a copy so robot code cannot accidentally alter inventory.
+    hand_copy = [
+        card.copy() if card is not None else None
+        for card in robot_hand
+    ]
+
+    if top_discard_card is None:
+        legal_slot = None
+    else:
+        legal_slot = find_legal_card_slot()
+
+    vision_state = {
+        "discard": confirmed_discard,
+        "hand_scan": confirmed_hand_scan,
+        "robot_hand": hand_copy,
+        "legal_slot": legal_slot
+    }
+
+
+while True:
+    success, frame = camera.read()
+
+    if not success:
+        break
+
+    # Keep an untouched image for contour detection.
+    clean_frame = frame.copy()
+    frame_height, frame_width = frame.shape[:2]
+
+    discard_zone = (
+        int(frame_width * 0.05),
+        int(frame_height * 0.15),
+        int(frame_width * 0.43),
+        int(frame_height * 0.85)
+    )
+
+    hand_zone = (
+        int(frame_width * 0.57),
+        int(frame_height * 0.15),
+        int(frame_width * 0.95),
+        int(frame_height * 0.85)
+    )
+
+    # Crop each zone from the clean frame, then identify its card separately.
+    discard_image = clean_frame[
+        discard_zone[1]:discard_zone[3],
+        discard_zone[0]:discard_zone[2]
+    ]
+
+    hand_image = clean_frame[
+        hand_zone[1]:hand_zone[3],
+        hand_zone[0]:hand_zone[2]
+    ]
+
+    discard_result = scan_card_in_zone(discard_image)
+    hand_result = scan_card_in_zone(hand_image)
+
+    # automatic updater
+    auto_update_game_state(discard_result, hand_result)
+
+    # update dictionary every frame 
+    update_vision_state(discard_result, hand_result)
+
+    # Draw fixed zone outlines.
+    cv2.rectangle(
+        frame,
+        (discard_zone[0], discard_zone[1]),
+        (discard_zone[2], discard_zone[3]),
+        (255, 0, 0),
+        3
+    )
+
+    cv2.rectangle(
+        frame,
+        (hand_zone[0], hand_zone[1]),
+        (hand_zone[2], hand_zone[3]),
+        (0, 165, 255),
+        3
+    )
+
+    # Live results for both cards.
+    discard_text = f"DISCARD: {format_card_result(discard_result)}"
+    hand_text = f"HAND: {format_card_result(hand_result)}"
+
+    cv2.putText(
+        frame,
+        discard_text,
+        (discard_zone[0] + 10, discard_zone[1] + 35),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.65,
+        (255, 0, 0),
+        2
+    )
+
+    cv2.putText(
+        frame,
+        hand_text,
+        (hand_zone[0] + 10, hand_zone[1] + 35),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.65,
+        (0, 165, 255),
+        2
+    )
+
+    # Show the perspective-corrected version of each found card.
+    if discard_result is not None:
+        cv2.imshow(
+            "Discard Card - Straightened",
+            discard_result["flat_card"]
+        )
+
+    if hand_result is not None:
+        cv2.imshow(
+            "Hand Card - Straightened",
+            hand_result["flat_card"]
+        )
+
+    cv2.putText(
+        frame,
+        "T: save discard | 0-9: save hand card | P: choose | R: play | Q: quit",
+        (20, frame_height - 20),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.5,
+        (255, 255, 255),
+        2
+    )
 
     cv2.imshow("Uno Card Vision - Q quits", frame)
 
@@ -658,64 +820,72 @@ while True:
     if key == ord("q"):
         break
 
-    # Press T to save the confirmed card as the top discard card.
+    # T saves the card currently visible in the discard zone.
     if key == ord("t"):
-        if last_confirmed_card is None:
-            print("Top discard was not saved: wait for a confirmed result first.")
+        if not card_result_is_usable(discard_result):
+            print("Discard was not saved: wait for a recognized discard card.")
         else:
             set_top_discard_card(
-                last_confirmed_card["color"],
-                last_confirmed_card["rank"]
+                discard_result["color"],
+                discard_result["rank"]
             )
 
-    # Press P to show the first legal card the robot can play.
+    # P displays the first legal inventory card.
     if key == ord("p"):
-       legal_slot = find_legal_card_slot()
+        legal_slot = find_legal_card_slot()
 
-       if top_discard_card is None:
-           print("Cannot choose a card: scan the top discard card and press T first.")
+        if top_discard_card is None:
+            print("Cannot choose: scan the discard card and press T first.")
 
-       elif legal_slot is None:
-           print("No legal card available: robot must draw a card.")
+        elif legal_slot is None:
+            print("No legal card available: robot must draw a card.")
 
-       else:
-           card = robot_hand[legal_slot]
+        else:
+            card = robot_hand[legal_slot]
 
-           if card["color"] == "WILD":
-               print(f"Robot should play slot {legal_slot}: WILD")
-           else:
-               print(
-                   f"Robot should play slot {legal_slot}: "
-                   f"{card['color']} {card['rank']}"
-               )
+            if card["color"] == "WILD":
+                print(f"Robot should play slot {legal_slot}: WILD")
+            else:
+                print(
+                    f"Robot should play slot {legal_slot}: "
+                    f"{card['color']} {card['rank']}"
+                )
 
-    # Press R after moving the suggested physical card to the discard pile.
+    # R commits the recommended card as played after it is physically moved.
     if key == ord("r"):
-       legal_slot = find_legal_card_slot()
+        legal_slot = find_legal_card_slot()
 
-       if top_discard_card is None:
-           print("Cannot play: scan the top discard card and press T first.")
+        if top_discard_card is None:
+            print("Cannot play: scan the discard card and press T first.")
 
-       elif legal_slot is None:
-           print("Cannot play: no legal card is available.")
+        elif legal_slot is None:
+            print("Cannot play: no legal card is available.")
 
-       else:
-           play_card_from_slot(legal_slot)
+        else:
+            play_card_from_slot(legal_slot)
 
-    # Press 0 through 6 to store the confirmed card in that hand slot.
+    # V prints the one robot-ready state object.
+    if key == ord("v"):
+        print("\n--- VISION STATE ---")
+        print(vision_state)
+        print("--------------------\n")
+
+        
+    # 0 through 9 saves the card currently visible in the hand-scan zone.
     if ord("0") <= key <= ord("9"):
         slot = key - ord("0")
 
-        if last_confirmed_card is None:
-            print("Card was not saved: wait for a confirmed result first.")
+        if not card_result_is_usable(hand_result):
+            print("Card was not saved: wait for a recognized hand card.")
 
         else:
             add_card_to_hand(
                 slot,
-                last_confirmed_card["color"],
-                last_confirmed_card["rank"]
+                hand_result["color"],
+                hand_result["rank"]
             )
-            print(f"Saved detected card to slot {slot}.")
+            print(f"Saved hand-scan card to slot {slot}.")
 
+# cleanup 
 camera.release()
 cv2.destroyAllWindows()
