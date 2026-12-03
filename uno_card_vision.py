@@ -163,7 +163,7 @@ def play_card_from_slot(slot):
 CAMERA_INDEX = 0
 MIN_MATCH_SCORE = 0.22
 
-camera = cv2.VideoCapture(CAMERA_INDEX, cv2.CAP_AVFOUNDATION)
+camera = cv2.VideoCapture(CAMERA_INDEX, cv2.CAP_AVFOUNDATION) # replace CAP_AVFOUNDATION (MAC only) with CAP_DSHOW for Windows 
 
 # Request a faster, lower-resolution live stream.
 camera.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
